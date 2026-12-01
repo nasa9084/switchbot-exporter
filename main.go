@@ -89,12 +89,12 @@ func run() error {
 				log.Print("reloaded devices")
 			case errCh := <-reloadCh:
 				if err := reloadDevices(sc); err != nil {
-					log.Printf("error relaoding devices: %v", err)
+					log.Printf("error reloading devices: %v", err)
 					errCh <- err
 				} else {
 					errCh <- nil
 				}
-				log.Print("relaoded devices")
+				log.Print("reloaded devices")
 			}
 		}
 	}()
@@ -153,14 +153,46 @@ func reloadDevices(sc *switchbot.Client) error {
 	}
 	log.Print("got device list")
 
+	// drop devices that were removed or renamed since the last reload
+	deviceLabels.Reset()
 	for _, device := range devices {
-		deviceLabels.WithLabelValues(device.ID, device.Name, strings.ToLower(device.Name)).Set(0)
+		deviceLabels.WithLabelValues(device.ID, device.Name, slugify(device.Name)).Set(0)
 	}
 	for _, device := range infrared {
-		deviceLabels.WithLabelValues(device.ID, device.Name, strings.ToLower(device.Name)).Set(0)
+		deviceLabels.WithLabelValues(device.ID, device.Name, slugify(device.Name)).Set(0)
 	}
 
 	return nil
+}
+
+var transliterator = strings.NewReplacer(
+	"ä", "ae", "ö", "oe", "ü", "ue", "ß", "ss",
+	"à", "a", "á", "a", "â", "a",
+	"è", "e", "é", "e", "ê", "e", "ë", "e",
+	"ì", "i", "í", "i", "î", "i", "ï", "i",
+	"ò", "o", "ó", "o", "ô", "o",
+	"ù", "u", "ú", "u", "û", "u",
+	"ç", "c", "ñ", "n",
+)
+
+// slugify turns a device name into a URL-safe label value,
+// e.g. "Büro Nord" -> "buero-nord".
+func slugify(name string) string {
+	s := transliterator.Replace(strings.ToLower(name))
+
+	var b strings.Builder
+	dash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			dash = false
+		} else if !dash && b.Len() > 0 {
+			b.WriteByte('-')
+			dash = true
+		}
+	}
+
+	return strings.TrimSuffix(b.String(), "-")
 }
 
 func (h *Handler) Discover(w http.ResponseWriter, r *http.Request) {
@@ -185,9 +217,9 @@ func (h *Handler) Discover(w http.ResponseWriter, r *http.Request) {
 		switchbot.ContactSensor: {},
 	}
 
-	data := make([]StaticConfig, len(devices))
+	data := make([]StaticConfig, 0, len(devices))
 
-	for i, device := range devices {
+	for _, device := range devices {
 		_, deviceTypeIsSupported := supportedDeviceTypes[device.Type]
 		if !deviceTypeIsSupported {
 			log.Printf("ignoring device %s with unsupported type: %s", device.ID, device.Type)
@@ -202,10 +234,10 @@ func (h *Handler) Discover(w http.ResponseWriter, r *http.Request) {
 		staticConfig.Targets[0] = device.ID
 		staticConfig.Labels["device_id"] = device.ID
 		staticConfig.Labels["device_name"] = device.Name
-		staticConfig.Labels["device_slug"] = strings.ToLower(device.Name)
+		staticConfig.Labels["device_slug"] = slugify(device.Name)
 		staticConfig.Labels["device_type"] = string(device.Type)
 
-		data[i] = staticConfig
+		data = append(data, staticConfig)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -323,8 +355,8 @@ func (h *Handler) Metrics(w http.ResponseWriter, r *http.Request) {
 		log.Printf("getting device status: %s", target)
 		status, err := h.switchbotClient.Device().Status(r.Context(), target)
 		if err != nil {
-			log.Printf("getting device status: %v", err)
-			return
+			log.Printf("getting device status of %s: %v", target, err)
+			continue
 		}
 		log.Printf("got device status: %s", target)
 
